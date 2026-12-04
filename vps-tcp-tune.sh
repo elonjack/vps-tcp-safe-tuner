@@ -1171,11 +1171,18 @@ qdisc_snapshot() {
   printf '%s\t%s' "$kind" "$spec"
 }
 normalize_qdisc_spec() {
-  awk '{
+  awk 'function size_in_bytes(value, unit, power) {
+    unit = substr(value, length(value) - 1, 1)
+    power = index("KMGT", unit)
+    sub(/[KMGT]?b$/, "", value)
+    return sprintf("%.0f", value * (1024 ^ power))
+  }
+  {
     previous = ""
     for (i = 1; i <= NF; i += 1) {
       token = $i
       if ((previous == "limit" || previous == "flow_limit") && token ~ /^[0-9]+p$/) sub(/p$/, "", token)
+      if ((previous == "quantum" || previous == "initial_quantum") && token ~ /^[0-9]+(\.[0-9]+)?[KMGT]?b$/) token = size_in_bytes(token)
       printf "%s%s", (i == 1 ? "" : " "), token
       previous = $i
     }

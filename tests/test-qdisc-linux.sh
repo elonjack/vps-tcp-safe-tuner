@@ -48,7 +48,7 @@ ip link add mq0 numtxqueues 2 numrxqueues 2 type veth peer name mqpeer
 ip link set mq0 up
 ip link set mqpeer up
 tc qdisc replace dev mq0 root handle 1: mq
-tc qdisc replace dev mq0 parent 1:1 fq limit 4096
+tc qdisc replace dev mq0 parent 1:1 fq limit 4096 quantum 1514 initial_quantum 16384
 tc qdisc replace dev mq0 parent 1:2 fq_codel limit 8192 flows 512
 [[ $(qdisc_snapshot mq0 "$fixture/mq-before") == $'mq\t'* ]]
 
