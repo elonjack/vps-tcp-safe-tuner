@@ -4,7 +4,7 @@ set -Eeuo pipefail
 
 readonly VERSION='6.5.3'
 readonly REPOSITORY='elonjack/vps-tcp-safe-tuner'
-readonly EXPECTED_SHA256='b5e78d750c78975ec195bb7753083c3a1751bf602fff47d3b67e002813c633c0'
+readonly EXPECTED_SHA256='adc2bb0dbfb7f09dc2a991c0c746bac87c3de4f40e2416c1f340c7ced9ea0715'
 readonly DOWNLOAD_URL="https://github.com/$REPOSITORY/releases/download/v$VERSION/vps-tcp-tune.sh"
 readonly INSTALL_PATH='/usr/local/bin/vps-tcp-tune'
 

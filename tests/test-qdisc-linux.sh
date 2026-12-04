@@ -55,7 +55,7 @@ tc qdisc replace dev mq0 parent 1:2 fq_codel limit 8192 flows 512
 (
   begin_qdisc_trial mq0
   apply_shape mq0 30
-  [[ $(tc qdisc show dev mq0) == *'qdisc htb 1: root'* ]]
+  [[ $(tc qdisc show dev mq0) == *'qdisc htb 2: root'* ]]
   finish_qdisc_trial
 )
 [[ ! -e $QDISC_TRIAL_STATE ]]

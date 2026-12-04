@@ -1135,6 +1135,10 @@ search_buffer_candidates() {
 
 qdisc_leaf_is_restorable() { case "$1" in fq|fq_codel|pfifo_fast|pfifo|bfifo) return 0 ;; *) return 1 ;; esac; }
 qdisc_is_restorable() { case "$1" in fq|fq_codel|pfifo_fast|pfifo|bfifo|mq) return 0 ;; *) return 1 ;; esac; }
+qdisc_root_info() {
+  tc qdisc show dev "$1" | awk '!found && $1 == "qdisc" && $4 == "root" {print $2 "\t" $3; found=1}'
+}
+
 qdisc_snapshot_mq() {
   local iface=$1 snapshot_file=$2 line kind parent spec found=0
   : >"$snapshot_file"; chmod 600 "$snapshot_file"
@@ -1143,7 +1147,7 @@ qdisc_snapshot_mq() {
     kind=$(awk '{print $2}' <<<"$line")
     parent=$(awk '{for (i = 1; i <= NF; i += 1) if ($i == "parent") {print $(i + 1); exit}}' <<<"$line")
     qdisc_leaf_is_restorable "$kind" || return 1
-    [[ $parent =~ ^(:|[0-9]+:)[1-9][0-9]*$ ]] || return 1
+    [[ $parent =~ ^[[:xdigit:]]{0,4}:[[:xdigit:]]{1,4}$ && ${parent##*:} != 0 ]] || return 1
     spec=$(awk -v p="$parent" '{for (i = 1; i <= NF; i += 1) if ($i == "parent" && $(i + 1) == p) {for (j = i + 2; j <= NF; j += 1) printf "%s%s", (j == i + 2 ? "" : " "), $j; exit}}' <<<"$line")
     printf '%s\t%s\t%s\n' "$kind" "$parent" "$spec" >>"$snapshot_file"
     found=1
@@ -1177,22 +1181,42 @@ normalize_qdisc_spec() {
     }
   }' <<<"$1"
 }
+prepare_mq_root() {
+  local iface=$1 snapshot_file=$2 info current_kind current_handle parent wanted
+  IFS=$'\t' read -r _ parent _ <"$snapshot_file" || return 1
+  [[ $parent =~ ^[[:xdigit:]]{0,4}:[[:xdigit:]]{1,4}$ && ${parent##*:} != 0 ]] || return 1
+  info=$(qdisc_root_info "$iface") || return 1
+  IFS=$'\t' read -r current_kind current_handle <<<"$info"
+  wanted=${parent%:*}:
+  if [[ $wanted == : || $wanted == 0: ]]; then
+    if [[ $current_kind == mq && $current_handle != 0: ]]; then wanted=$current_handle
+    elif [[ $current_handle == 1: ]]; then wanted=2:
+    else wanted=1:; fi
+  fi
+  if [[ $current_kind != mq || $current_handle != "$wanted" ]]; then
+    # Linux rejects changing qdisc kind while retaining the current root handle.
+    if [[ $current_handle == "$wanted" ]]; then
+      tc qdisc replace dev "$iface" root mq || return 1
+    fi
+    tc qdisc replace dev "$iface" root handle "$wanted" mq || return 1
+  fi
+  printf '%s\n' "$wanted"
+}
 restore_mq_root_qdisc() {
-  local iface=$1 snapshot_file=$2 kind parent spec minor
+  local iface=$1 snapshot_file=$2 kind parent spec handle
   local -a arguments=()
   [[ -f $snapshot_file ]] || return 1
-  tc qdisc replace dev "$iface" root handle 1: mq || return 1
+  handle=$(prepare_mq_root "$iface" "$snapshot_file") || return 1
   while IFS=$'\t' read -r kind parent spec; do
     qdisc_leaf_is_restorable "$kind" || return 1
-    [[ $parent =~ ^(:|[0-9]+:)[1-9][0-9]*$ ]] || return 1
-    minor=${parent##*:}
+    [[ $parent =~ ^[[:xdigit:]]{0,4}:[[:xdigit:]]{1,4}$ && ${parent##*:} != 0 ]] || return 1
     arguments=()
     if [[ -n $spec ]]; then
       spec=$(normalize_qdisc_spec "$spec")
       local IFS=' '
       read -r -a arguments <<<"$spec"
     fi
-    tc qdisc replace dev "$iface" parent "1:$minor" "$kind" "${arguments[@]}" || return 1
+    tc qdisc replace dev "$iface" parent "${handle}${parent##*:}" "$kind" "${arguments[@]}" || return 1
   done <"$snapshot_file"
 }
 restore_root_qdisc() {
@@ -1265,18 +1289,17 @@ active_qdisc_is_fq() {
   ' <<<"$output"
 }
 apply_fq_candidate() {
-  local iface=$1 original_kind=$2 snapshot_file=$3 kind parent minor found=0
+  local iface=$1 original_kind=$2 snapshot_file=$3 kind parent handle found=0
   if [[ $original_kind != mq ]]; then
     tc qdisc replace dev "$iface" root fq
     return
   fi
   [[ -f $snapshot_file ]] || return 1
-  tc qdisc replace dev "$iface" root handle 1: mq || return 1
+  handle=$(prepare_mq_root "$iface" "$snapshot_file") || return 1
   while IFS=$'\t' read -r kind parent _; do
     qdisc_leaf_is_restorable "$kind" || return 1
-    [[ $parent =~ ^(:|[0-9]+:)[1-9][0-9]*$ ]] || return 1
-    minor=${parent##*:}
-    tc qdisc replace dev "$iface" parent "1:$minor" fq || return 1
+    [[ $parent =~ ^[[:xdigit:]]{0,4}:[[:xdigit:]]{1,4}$ && ${parent##*:} != 0 ]] || return 1
+    tc qdisc replace dev "$iface" parent "${handle}${parent##*:}" fq || return 1
     found=1
   done <"$snapshot_file"
   (( found ))
@@ -1466,14 +1489,11 @@ write_shape_service() {
   script_tmp=$(mktemp "${SHAPE_SCRIPT}.XXXXXX") || return 1
   unit_tmp=$(mktemp "${SHAPE_UNIT}.XXXXXX") || { rm -f "$script_tmp"; return 1; }
   state_tmp=$(mktemp "$STATE_DIR/qdisc.XXXXXX") || { rm -f "$script_tmp" "$unit_tmp"; return 1; }
-  if ! cat >"$script_tmp" <<EOF
-#!/usr/bin/env bash
-$SHAPE_SCRIPT_MARKER
-set -Eeuo pipefail
-tc qdisc replace dev '$iface' root handle 1: htb default 10
-tc class replace dev '$iface' parent 1: classid 1:10 htb rate ${rate}mbit ceil ${rate}mbit
-tc qdisc replace dev '$iface' parent 1:10 handle 10: fq
-EOF
+  if ! {
+    printf '#!/usr/bin/env bash\n%s\nset -Eeuo pipefail\n' "$SHAPE_SCRIPT_MARKER"
+    declare -f qdisc_root_info apply_htb
+    printf 'apply_htb %q %q\n' "$iface" "$rate"
+  } >"$script_tmp"
   then
     rm -f "$script_tmp" "$unit_tmp" "$state_tmp"; return 1
   fi
@@ -1511,9 +1531,17 @@ EOF
 }
 apply_shape() {
   validate_iface "$1"
-  tc qdisc replace dev "$1" root handle 1: htb default 10 &&
-    tc class replace dev "$1" parent 1: classid 1:10 htb rate "${2}mbit" ceil "${2}mbit" &&
-    tc qdisc replace dev "$1" parent 1:10 handle 10: fq
+  apply_htb "$@"
+}
+apply_htb() {
+  local iface=$1 rate=$2 info current_kind current_handle handle=1:
+  info=$(qdisc_root_info "$iface") || return 1
+  IFS=$'\t' read -r current_kind current_handle <<<"$info"
+  if [[ $current_kind == htb && $current_handle != 0: ]]; then handle=$current_handle
+  elif [[ $current_handle == 1: ]]; then handle=2:; fi
+  tc qdisc replace dev "$iface" root handle "$handle" htb default 10 &&
+    tc class replace dev "$iface" parent "$handle" classid "${handle}10" htb rate "${rate}mbit" ceil "${rate}mbit" &&
+    tc qdisc replace dev "$iface" parent "${handle}10" fq
 }
 shape() {
   require_root; require_linux; require_command tc; require_command systemctl; lock; validate_common; is_positive_integer "$SHAPE_RATE" || fail 'shape 需要 --shape-rate 正整数。'; (( SHAPE_RATE <= 100000 )) || fail '--shape-rate 不能超过 100000 Mbit/s。'
@@ -1893,7 +1921,7 @@ write_runtime_service() {
   {
     printf '#!/usr/bin/env bash\n%s\nset -Eeuo pipefail\n' "$RUNTIME_MARKER"
     printf 'readonly QDISC_TUNE_STATE=%q SHAPE_STATE=%q ROUTE_STATE=%q LOCK_FILE=%q\n' "$QDISC_TUNE_STATE" "$SHAPE_STATE" "$ROUTE_STATE" "$LOCK_FILE"
-    declare -f is_safe_iface is_positive_integer route_field route_with_windows recover_runtime active_root_qdisc active_qdisc_is_fq qdisc_leaf_is_restorable qdisc_snapshot qdisc_snapshot_mq apply_fq_candidate
+    declare -f is_safe_iface is_positive_integer route_field route_with_windows recover_runtime active_root_qdisc active_qdisc_is_fq qdisc_leaf_is_restorable qdisc_snapshot qdisc_snapshot_mq qdisc_root_info prepare_mq_root apply_fq_candidate
     printf 'exec 9>"$LOCK_FILE"\nflock -n 9 || exit 0\nrecover_runtime\n'
   } >"$temporary_file"
   chmod 700 "$temporary_file" && mv -f "$temporary_file" "$RUNTIME_SCRIPT" || return 1
