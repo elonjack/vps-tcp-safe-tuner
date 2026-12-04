@@ -16,7 +16,7 @@ assert_equals 1 "$(rate_to_mbit 1000 Kbits/sec)" 'Kbit 转 Mbit'
 assert_equals 1126 "$(transfer_to_mib 1.10 GBytes)" 'GBytes 转 MiB'
 assert_equals 1024 "$(retrans_per_gib 1000 1000)" '按传输量归一化重传'
 assert_equals 'limit 2048 flows 512 flow_limit 100 target 5.0ms interval 100.0ms' "$(normalize_qdisc_spec 'limit 2048p flows 512 flow_limit 100p target 5.0ms interval 100.0ms')" 'tc 显示参数规范化'
-assert_equals 85 "$(estimate_wizard_traffic_gib 3000)" '三千兆一键流程约八十GiB级上限'
+assert_equals 100 "$(estimate_wizard_traffic_gib 3000)" '三千兆一键流程估算含预热'
 
 is_safe_iface eth0 || { printf '常规网卡名校验失败。\n' >&2; exit 1; }
 is_safe_iface 'ens3.100' || { printf 'VLAN 网卡名校验失败。\n' >&2; exit 1; }
@@ -27,6 +27,41 @@ if guard_test_traffic '测试流量护栏' 10000 3 >/dev/null 2>&1; then printf 
 export ALLOW_HIGH_TRAFFIC=1
 guard_test_traffic '测试流量护栏' 10000 3 >/dev/null 2>&1 || { printf '显式高流量授权未生效。\n' >&2; exit 1; }
 export MAX_TEST_GIB=20 ALLOW_HIGH_TRAFFIC=0
+
+(
+  MAX_TEST_GIB=1; TRAFFIC_USED_BYTES=0; TRAFFIC_BUDGET_BLOCKED=0; ALLOW_HIGH_TRAFFIC=0
+  monitor_iperf() {
+    if (( TRAFFIC_USED_BYTES == 0 )); then
+      printf '1 734003200\n对端断开\n'
+    else
+      assert_equals 339738624 "$1" '失败尝试扣减后续测速的可用预算'
+      printf 'budget 340000000\n部分测速输出\n'
+    fi
+  }
+  if run_budgeted_iperf 3; then printf '失败的测速被错误接受。\n' >&2; exit 1; fi
+  assert_equals 734003200 "$TRAFFIC_USED_BYTES" '失败的测速仍计入累计流量'
+  assert_equals '对端断开' "$IPERF_OUTPUT" '普通对端错误可以交给端口重试逻辑'
+  if run_budgeted_iperf 3; then printf '预算内的运行中停止未生效。\n' >&2; exit 1; fi
+  assert_equals 1074003200 "$TRAFFIC_USED_BYTES" '后续尝试和之前失败的流量合并'
+  assert_equals 1 "$TRAFFIC_BUDGET_BLOCKED" '预算终止标记'
+  if run_budgeted_iperf 3; then printf '到达预算后仍允许发起测速。\n' >&2; exit 1; fi
+  assert_equals 1074003200 "$TRAFFIC_USED_BYTES" '预算耗尽后未启动下一次测试'
+)
+
+(
+  fixture_counter=$(mktemp)
+  trap 'rm -f -- "$fixture_counter"' EXIT
+  printf '0\n' >"$fixture_counter"
+  network_byte_count() {
+    local value
+    read -r value <"$fixture_counter"
+    printf '%s\n' "$(( value + 600 ))" >"$fixture_counter"
+    printf '%s\n' "$value"
+  }
+  timeout() { exec sleep 3; }
+  result=$(monitor_iperf 1000 4)
+  [[ $result == 'budget '* ]] || { printf '监控器未能在测试运行期间中止。\n' >&2; exit 1; }
+)
 
 parse_options --peer-max-rtt 80 --max-test-gib 5 --max-rate-spread 35 --allow-public-peers --allow-high-traffic --allow-sysctl-conflicts --forward-only --experiment-qdisc
 assert_equals 80 "$PEER_MAX_RTT" '公共节点 RTT 参数解析'
@@ -111,27 +146,23 @@ MEASURE_FIXTURE=stable TEST_INDEX=0
 measure_direction forward '出站' >/dev/null 2>&1 || { printf '稳定基线被错误拒绝。\n' >&2; exit 1; }
 assert_equals 1550 "$DIRECTION_RATE" '稳定样本中位吞吐'
 assert_equals 6 "$DIRECTION_RATE_SPREAD" '稳定样本波动率'
-export ROUNDS=5 MEASURE_STAGE_TRANSFER_MIB=0
+export ROUNDS=5
 MEASURE_FIXTURE=one_outlier TEST_INDEX=0
 measure_direction forward '出站' >/dev/null 2>&1 || { printf '五轮中单个离群样本未被安全剔除。\n' >&2; exit 1; }
 assert_equals 115 "$DIRECTION_RATE" '离群过滤后的中位吞吐'
 assert_equals 35 "$DIRECTION_RATE_SPREAD" '离群过滤后的波动率'
 assert_equals 15465 "$DIRECTION_RETRANS" '离群轮重传未参与评分'
 assert_equals 519 "$DIRECTION_TRANSFER_MIB" '离群轮实际流量仍计入总量'
-MEASURE_FIXTURE=noisy_majority TEST_INDEX=0 MEASURE_STAGE_TRANSFER_MIB=0
+MEASURE_FIXTURE=noisy_majority TEST_INDEX=0
 measure_direction forward '出站' >/dev/null 2>&1 || { printf '五轮中多数稳定样本簇被错误拒绝。\n' >&2; exit 1; }
 assert_equals 71 "$DIRECTION_RATE" '噪声线路多数簇中位吞吐'
 assert_equals 30 "$DIRECTION_RATE_SPREAD" '噪声线路多数簇波动率'
 assert_equals 4870 "$DIRECTION_RETRANS" '噪声线路离群轮重传未参与评分'
 assert_equals 360 "$DIRECTION_TRANSFER_MIB" '噪声线路离群轮流量仍计入总量'
 assert_equals 1 "$DIRECTION_NOISY" '噪声线路标记'
-MEASURE_FIXTURE=chaotic TEST_INDEX=0 MEASURE_STAGE_TRANSFER_MIB=0
+MEASURE_FIXTURE=chaotic TEST_INDEX=0
 if measure_direction forward '出站' >/dev/null 2>&1; then printf '没有多数稳定簇的五轮样本被错误接受。\n' >&2; exit 1; fi
-export ROUNDS=1 MAX_TEST_GIB=1 MEASURE_STAGE_TRANSFER_MIB=0
-MEASURE_FIXTURE=stable TEST_INDEX=0
-if measure_direction forward '出站' >/dev/null 2>&1; then printf '实际传输量运行中护栏未生效。\n' >&2; exit 1; fi
-[[ $MEASURE_FAILURE == *'实际传输'* ]] || { printf '实际流量护栏失败原因缺失。\n' >&2; exit 1; }
-export ROUNDS=3 MAX_TEST_GIB=20 MEASURE_STAGE_TRANSFER_MIB=0
+export ROUNDS=3 MAX_TEST_GIB=20
 
 tc() {
   if [[ $1 == class && $2 == show ]]; then
@@ -162,6 +193,42 @@ rm -f "$mq_snapshot"
 if active_qdisc_is_fq eth0; then printf '混合 mq 叶子被误判为全 FQ。\n' >&2; exit 1; fi
 TC_FIXTURE=mq_fq
 active_qdisc_is_fq eth0 || { printf '全 FQ 的 mq 叶子未被识别。\n' >&2; exit 1; }
+
+# 将生产状态目录换为临时目录，用真实状态文件模拟 mq 子队列恢复失败。
+(
+  fixture=$(mktemp -d)
+  trap 'rm -f -- "$fixture/script.sh" "$fixture/restore.log" "$fixture/state/"*; rmdir "$fixture/state" "$fixture" 2>/dev/null || true' EXIT
+  sed "s@^readonly STATE_DIR=.*@readonly STATE_DIR='$fixture/state'@" "$SCRIPT_DIR/../vps-tcp-tune.sh" >"$fixture/script.sh"
+  export -f assert_equals
+  bash -s "$fixture/script.sh" "$fixture/restore.log" <<'QDISC_TEST'
+    set -Eeuo pipefail
+    source "$1"
+    # Git Bash 下的 NTFS 不支持 install -m 设置 Linux 目录属主权限。
+    if [[ $(uname -s) != Linux ]]; then install() { mkdir -p -- "${@: -1}"; }; fi
+    tc() {
+      if [[ $1 == qdisc && $2 == show ]]; then
+        printf '%s\n' 'qdisc mq 0: root' 'qdisc fq 0: parent :1 limit 4096p pacing' 'qdisc fq 0: parent :2 limit 8192p pacing'
+      elif [[ ${5:-} == parent && ${6:-} == 1:* ]]; then
+        [[ ${RESTORE_FAIL:-0} == 0 ]]
+      fi
+    }
+    trial_status=0
+    (
+      begin_qdisc_trial eth0 || exit 10
+      RESTORE_FAIL=1
+      exit 130
+    ) >"$2" 2>&1 || trial_status=$?
+    if (( trial_status != 1 )); then cat -- "$2" >&2; fi
+    assert_equals 1 "$trial_status" '退出时的队列恢复失败被报告'
+    [[ -f $QDISC_TRIAL_STATE ]] || { printf '队列恢复失败时丢失待恢复状态。\n' >&2; exit 1; }
+    IFS=$'\t' read -r saved_iface saved_kind saved_snapshot <"$QDISC_TRIAL_STATE"
+    assert_equals eth0 "$saved_iface" '保存待恢复的网卡'
+    assert_equals mq "$saved_kind" '保留失败试验的根队列类型'
+    assert_equals $'fq\t:1\tlimit 4096p pacing\nfq\t:2\tlimit 8192p pacing' "$(cat -- "$saved_snapshot")" '恢复失败后保留各叶子参数'
+    recover_qdisc_trial
+    [[ ! -e $QDISC_TRIAL_STATE && ! -e $saved_snapshot ]] || { printf '成功恢复后未清理快照。\n' >&2; exit 1; }
+QDISC_TEST
+)
 
 KEYS=(one two three); VALUES=(1 2 3)
 set_setting_value two 22 || { printf '候选设置更新失败。\n' >&2; exit 1; }
@@ -255,13 +322,13 @@ assert_equals 1 "$WIZARD_PATH_CALLS" '五阶段向导调用路径质量检测'
 assert_equals 1 "$WIZARD_SHAPER_CALLS" '五阶段向导调用整形扫描和复测'
 assert_equals 0 "$WIZARD_MODE" '五阶段向导完成后恢复模式标记'
 
-# 菜单1高带宽只做一次总确认；确认后直接完成五阶段，并把总确认视为本次流量授权。
+# 菜单1的普通确认不解除本次测速预算。
 WIZARD_TUNE_CALLS=0; WIZARD_PATH_CALLS=0; WIZARD_SHAPER_CALLS=0
 export MENU_MODE=1 ALLOW_HIGH_TRAFFIC=0 TUNING_APPLIED=0 BANDWIDTH_MBIT=3000 MAX_TEST_GIB=50
 wizard >/dev/null
 assert_equals 1 "$WIZARD_TUNE_CALLS" '菜单高带宽确认后调用基础调优'
 assert_equals 1 "$WIZARD_PATH_CALLS" '菜单高带宽确认后调用路径检测'
 assert_equals 1 "$WIZARD_SHAPER_CALLS" '菜单高带宽确认后调用扫描和复测'
-assert_equals 1 "$ALLOW_HIGH_TRAFFIC" '菜单总确认作为本次高流量授权'
+assert_equals 0 "$ALLOW_HIGH_TRAFFIC" '菜单总确认后仍执行流量护栏'
 
 printf 'Shell 功能测试通过。\n'

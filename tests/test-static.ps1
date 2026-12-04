@@ -39,7 +39,7 @@ if ($content -notmatch 'qdisc_candidate_is_better') { throw 'Missing measured FQ
 if ($content -notmatch 'restore_managed_qdisc_tune') { throw 'Missing managed active-qdisc rollback.' }
 if ($content -notmatch 'normalize_qdisc_spec') { throw 'Missing tc display-to-input qdisc normalization.' }
 if ($content -notmatch 'abort_after_qdisc_restore_failure') { throw 'Missing sysctl fallback after qdisc restore failure.' }
-if ($content -notmatch 'MEASURE_STAGE_TRANSFER_MIB') { throw 'Missing runtime traffic-volume guard.' }
+if ($content -notmatch 'TRAFFIC_USED_BYTES' -or $content -notmatch 'monitor_iperf') { throw 'Missing cumulative runtime traffic-volume guard.' }
 if ($content -notmatch 'transaction\.tsv') { throw 'Missing per-run transaction snapshot.' }
 if ($content -notmatch 'restore_transaction_values') { throw 'Missing per-run transaction restore.' }
 if ($content -notmatch 'run_measure_iperf') { throw 'Missing same-peer iperf3 port fallback.' }
@@ -60,7 +60,8 @@ if ($content -notmatch '(?m)^wizard\(\)') { throw 'Missing five-stage wizard ent
 if ($content -notmatch '(?m)^path_quality_check\(\)') { throw 'Missing 40-percent path-quality stage.' }
 if ($content -notmatch 'coarse=\(55 70 82 90 96 100 106 114 123 133 145\)') { throw 'Missing low-to-high policer sweep.' }
 if ($content -notmatch 'APPLIED_CHANGED_COUNT' -or $content -notmatch 'APPLIED_UNCHANGED_COUNT') { throw 'Apply result must distinguish changed and unchanged settings.' }
-if ($installContent -notmatch "readonly VERSION='6\.5\.2'") { throw 'Installer version is stale.' }
+$scriptVersion = [regex]::Match($content, "(?m)^readonly VERSION='([0-9]+\.[0-9]+\.[0-9]+)'$")
+if (-not $scriptVersion.Success -or $installContent -notmatch "readonly VERSION='$([regex]::Escape($scriptVersion.Groups[1].Value))'") { throw 'Installer version does not match vps-tcp-tune.sh.' }
 if ($installContent -match "EXPECTED_SHA256='TO_BE_REPLACED'") { throw 'Installer checksum placeholder was not replaced.' }
 if ($installContent -notmatch '--local') { throw 'Installer needs an offline/local verified path.' }
 $expectedMatch = [regex]::Match($installContent, "EXPECTED_SHA256='([0-9a-f]{64})'")

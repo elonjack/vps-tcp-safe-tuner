@@ -2,9 +2,9 @@
 # 安全安装器：下载固定 Release 资产或读取显式本地文件，并用内置 SHA-256 校验后安装。
 set -Eeuo pipefail
 
-readonly VERSION='6.5.2'
+readonly VERSION='6.5.3'
 readonly REPOSITORY='elonjack/vps-tcp-safe-tuner'
-readonly EXPECTED_SHA256='936fd11644a4719aa8329d95c41ccfb7a775ab826fe86ec9749144d6a795c777'
+readonly EXPECTED_SHA256='b5e78d750c78975ec195bb7753083c3a1751bf602fff47d3b67e002813c633c0'
 readonly DOWNLOAD_URL="https://github.com/$REPOSITORY/releases/download/v$VERSION/vps-tcp-tune.sh"
 readonly INSTALL_PATH='/usr/local/bin/vps-tcp-tune'
 
@@ -30,12 +30,12 @@ else
 fi
 actual_sha256=$(sha256sum "$temporary_file" | awk '{print tolower($1)}')
 [[ $actual_sha256 == "$EXPECTED_SHA256" ]] || fail 'SHA-256 校验失败，未安装任何文件。'
-head -n 3 "$temporary_file" | grep -Fq 'vps-tcp-safe-tuner' || fail '文件标识不正确，未安装。'
+head -n 3 "$temporary_file" | grep -F 'vps-tcp-safe-tuner' >/dev/null || fail '文件标识不正确，未安装。'
 grep -Fqx "readonly VERSION='$VERSION'" "$temporary_file" || fail '脚本版本与安装器不一致，未安装。'
 
 if [[ -e $INSTALL_PATH || -L $INSTALL_PATH ]]; then
   [[ -f $INSTALL_PATH && ! -L $INSTALL_PATH ]] || fail "拒绝覆盖非普通文件：$INSTALL_PATH"
-  head -n 3 "$INSTALL_PATH" | grep -Fq 'vps-tcp-safe-tuner' || fail "拒绝覆盖不归本项目管理的文件：$INSTALL_PATH"
+  head -n 3 "$INSTALL_PATH" | grep -F 'vps-tcp-safe-tuner' >/dev/null || fail "拒绝覆盖不归本项目管理的文件：$INSTALL_PATH"
 fi
 
 if [[ ${EUID:-$(id -u)} -eq 0 ]]; then

@@ -6,7 +6,7 @@ set -Eeuo pipefail
 IFS=$'\n\t'
 umask 077
 
-readonly VERSION='6.5.2'
+readonly VERSION='6.5.3'
 readonly STATE_DIR='/var/lib/vps-tcp-safe-tuner'
 readonly SNAPSHOT_FILE="$STATE_DIR/baseline.tsv"
 readonly TRANSACTION_FILE="$STATE_DIR/transaction.tsv"
@@ -19,6 +19,7 @@ readonly SHAPE_SCRIPT='/usr/local/sbin/vps-tcp-safe-tuner-qdisc'
 readonly SHAPE_UNIT='/etc/systemd/system/vps-tcp-safe-tuner-qdisc.service'
 readonly SHAPE_STATE="$STATE_DIR/qdisc.tsv"
 readonly QDISC_TUNE_STATE="$STATE_DIR/qdisc-tune.tsv"
+readonly QDISC_TRIAL_STATE="$STATE_DIR/qdisc-trial.tsv"
 readonly ROUTE_STATE="$STATE_DIR/route-window.tsv"
 readonly RUNTIME_SCRIPT='/usr/local/sbin/vps-tcp-safe-tuner-runtime'
 readonly RUNTIME_UNIT='/etc/systemd/system/vps-tcp-safe-tuner-runtime.service'
@@ -117,7 +118,7 @@ vps-tcp-tune - 自适应 Linux VPS TCP 调优工具
   --policer-rounds N   每个限速器候选的测试轮数，默认 3，范围 2 到 5
   --peer-max-rtt MS    自动选择公共对端的最大 RTT，默认 120 ms
   --allow-public-peers 明确允许探测并测速内置第三方公共节点；非交互自动选择时必需
-  --max-test-gib N     单个阶段允许的估算流量上限，默认 50 GiB
+  --max-test-gib N     整次命令共享的测速流量预算，默认 50 GiB
   --allow-high-traffic 明确允许超过流量上限；--yes 不会代替此授权
   --max-rate-spread N  多轮吞吐最大波动百分比，默认 40；超出则拒绝据此调优
   --forward-only       只测试 VPS 出站；默认同时测试出站和入站
@@ -355,7 +356,11 @@ auto_pick_peer() {
     for port in "${IPERF_PORTS[@]}"; do
       # 先只做 TCP 握手；避免对每个端口都跑秒级满速 iperf3 测试。
       timeout 4 bash -c 'cat < /dev/null > "/dev/tcp/$1/$2"' _ "$host" "$port" 2>/dev/null || continue
-      probe=$(timeout 8 iperf3 -c "$host" -p "$port" -P 1 -t 2 2>&1) || continue
+      if ! run_budgeted_iperf 8 -c "$host" -p "$port" -P 1 -b 8M -t 2; then
+        (( TRAFFIC_BUDGET_BLOCKED == 0 )) || fail "$MEASURE_FAILURE"
+        continue
+      fi
+      probe=$IPERF_OUTPUT
       if [[ $probe == *'receiver'* ]]; then
         PEER=$host; PEER_PORT=$port
         ok "已选择公共对端：$PEER:$PEER_PORT（$location / $provider）。"
@@ -391,33 +396,115 @@ retrans_per_gib() {
   awk -v r="$retrans" -v m="$transfer_mib" 'BEGIN {printf "%.0f", r*1024/m}'
 }
 guard_test_traffic() {
-  local label=$1 rate=$2 tests=$3 estimated_gib
-  is_positive_integer "$rate" || return 0
-  estimated_gib=$(estimate_test_traffic_gib "$rate" "$tests")
-  say "$label：按 ${rate}Mbit/s、${tests} 次、每次 ${DURATION}s 估算，最多约 ${estimated_gib} GiB。"
-  (( estimated_gib <= MAX_TEST_GIB )) && return 0
-  if (( ALLOW_HIGH_TRAFFIC )); then
-    warn "估算流量超过 ${MAX_TEST_GIB} GiB，但已由 --allow-high-traffic 明确授权。"
-    return 0
+  local label=$1 rate=$2 tests=$3 estimated_bytes estimated_gib
+  if (( TRAFFIC_ACCOUNTING_FAILED )); then
+    TRAFFIC_BUDGET_BLOCKED=1; MEASURE_FAILURE='网卡流量计数已中断，停止本次剩余测速。'; warn "$MEASURE_FAILURE"; return 1
   fi
-  MEASURE_FAILURE="$label 估算约 ${estimated_gib} GiB，超过上限 ${MAX_TEST_GIB} GiB"
-  warn "$MEASURE_FAILURE；尚未发送该阶段测速流量。菜单1会在总确认时授权，命令行需显式加入 --allow-high-traffic。"
+  is_positive_integer "$rate" || return 0
+  estimated_bytes=$(( rate * (DURATION + 2) * tests * 125000 ))
+  estimated_gib=$(( (estimated_bytes + 1073741823) / 1073741824 ))
+  say "$label：按 ${rate} Mbit/s、${tests} 次、每次 ${DURATION}s 加 2s 预热，估算约 ${estimated_gib} GiB。"
+  (( ALLOW_HIGH_TRAFFIC || estimated_bytes <= MAX_TEST_GIB * 1073741824 - TRAFFIC_USED_BYTES )) && return 0
+  TRAFFIC_BUDGET_BLOCKED=1
+  MEASURE_FAILURE="$label 估算超过本次测速剩余预算（已计入 $(( TRAFFIC_USED_BYTES / 1048576 )) MiB，整次预算 ${MAX_TEST_GIB} GiB）"
+  warn "$MEASURE_FAILURE；已跳过本阶段。"
   return 1
-}
-estimate_test_traffic_gib() {
-  local rate=$1 tests=$2
-  awk -v r="$rate" -v d="$DURATION" -v n="$tests" 'BEGIN {g=r*d*n*1000000/8/1073741824; printf "%d", (g==int(g)?g:int(g)+1)}'
 }
 estimate_wizard_traffic_gib() {
   local rate=$1
-  # 8秒×40%路径检查 + 12秒×（基线1档 + 扫描最多18档 + 最终验证1档）。
-  awk -v r="$rate" 'BEGIN {seconds=8*0.4+12*20; g=r*seconds*1000000/8/1073741824; printf "%d", (g==int(g)?g:int(g)+1)}'
+  # 典型完整流程的估算，含每轮 2 秒预热；实际轮数、速率和端口重试会变化。
+  awk -v r="$rate" 'BEGIN {seconds=10*0.4+14*20; g=r*seconds*1000000/8/1073741824; printf "%d", (g==int(g)?g:int(g)+1)}'
 }
 MEASURE_RATE=''; MEASURE_RETRANS=''; MEASURE_RETRANS_PER_GIB=''; MEASURE_TRANSFER_MIB=''; MEASURE_RATE_SPREAD=''; MEASURE_NOISY=0
 MEASURE_REVERSE_RATE=''; MEASURE_REVERSE_RETRANS_PER_GIB=''; MEASURE_REVERSE_TRANSFER_MIB=''; MEASURE_REVERSE_RATE_SPREAD=''; MEASURE_REVERSE_NOISY=0
 MEASURE_RTT=''; MEASURE_FAILURE=''
 DIRECTION_RATE=''; DIRECTION_RETRANS=''; DIRECTION_RETRANS_PER_GIB=''; DIRECTION_TRANSFER_MIB=''; DIRECTION_RATE_SPREAD=''; DIRECTION_NOISY=0
-MEASURE_STAGE_TRANSFER_MIB=0
+TRAFFIC_USED_BYTES=0; TRAFFIC_BUDGET_BLOCKED=0; TRAFFIC_ACCOUNTING_FAILED=0; IPERF_OUTPUT=''
+
+network_byte_count() {
+  # 包括测试期间所有非回环网卡的收发字节，提前计入未生成结果的失败尝试。
+  awk -F: 'NF == 2 && $1 !~ /^[[:space:]]*lo[[:space:]]*$/ {
+    sub(/^[[:space:]]+/, "", $2); split($2, counters, /[[:space:]]+/)
+    if (counters[1] ~ /^[0-9]+$/ && counters[9] ~ /^[0-9]+$/) bytes += counters[1] + counters[9]
+  } END {printf "%.0f\n", bytes}' /proc/net/dev
+}
+
+monitor_iperf() (
+  local remaining=$1 deadline=$2 start current spent=0 status=accounting output_file pid=''
+  shift 2
+  start=$(network_byte_count) && [[ $start =~ ^[0-9]+$ ]] || return 1
+  output_file=$(mktemp) || return 1
+  trap 'if [[ -n $pid ]]; then kill -TERM "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi; rm -f -- "$output_file"' EXIT
+  trap 'exit 130' INT TERM HUP
+  timeout --kill-after=1 "$deadline" iperf3 "$@" >"$output_file" 2>&1 &
+  pid=$!
+  while :; do
+    if ! current=$(network_byte_count) || [[ ! $current =~ ^[0-9]+$ ]] || (( current < start + spent )); then
+      status=accounting
+      break
+    fi
+    spent=$(( current - start ))
+    if (( spent >= remaining )); then
+      status=budget
+      break
+    fi
+    if ! kill -0 "$pid" 2>/dev/null; then
+      status=0; wait "$pid" || status=$?
+      pid=''
+      sleep 0.05
+      if ! current=$(network_byte_count) || [[ ! $current =~ ^[0-9]+$ ]] || (( current < start + spent )); then
+        status=accounting
+      else
+        spent=$(( current - start ))
+        (( spent < remaining )) || status=budget
+      fi
+      break
+    fi
+    sleep 0.2
+  done
+  if [[ -n $pid ]]; then
+    kill -TERM "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    pid=''
+    if current=$(network_byte_count) && [[ $current =~ ^[0-9]+$ ]] && (( current >= start + spent )); then
+      spent=$(( current - start ))
+    fi
+  fi
+  printf '%s %s\n' "$status" "$spent"
+  cat -- "$output_file"
+)
+
+run_budgeted_iperf() {
+  local deadline=$1 result status spent remaining
+  shift
+  IPERF_OUTPUT=''
+  if (( ALLOW_HIGH_TRAFFIC )); then
+    IPERF_OUTPUT=$(timeout --kill-after=1 "$deadline" iperf3 "$@" 2>&1)
+    return
+  fi
+  remaining=$(( MAX_TEST_GIB * 1073741824 - TRAFFIC_USED_BYTES ))
+  if (( remaining <= 0 )); then
+    status=budget
+  elif result=$(monitor_iperf "$remaining" "$deadline" "$@"); then
+    IFS=' ' read -r status spent <<<"${result%%$'\n'*}"
+    TRAFFIC_USED_BYTES=$(( TRAFFIC_USED_BYTES + spent ))
+    [[ $result != *$'\n'* ]] || IPERF_OUTPUT=${result#*$'\n'}
+  else
+    status=accounting
+  fi
+  case "$status" in
+    budget)
+      MEASURE_FAILURE="已达到整次测速预算 ${MAX_TEST_GIB} GiB（网卡计入 $(( TRAFFIC_USED_BYTES / 1048576 )) MiB），停止剩余测速。"
+      ;;
+    accounting)
+      TRAFFIC_ACCOUNTING_FAILED=1
+      MEASURE_FAILURE='无法可靠读取网卡流量计数，停止本次剩余测速。'
+      ;;
+    *) return "$status" ;;
+  esac
+  TRAFFIC_BUDGET_BLOCKED=1
+  return 1
+}
 
 measure_rtt() {
   MEASURE_RTT=''; command -v ping >/dev/null 2>&1 || return 0
@@ -441,26 +528,27 @@ compact_iperf_error() {
   awk 'NF {line=$0} END {gsub(/[[:cntrl:]]/, " ", line); if (line != "") print substr(line, 1, 180)}' <<<"$1"
 }
 run_measure_iperf() {
-  local direction=${1:-forward} port output last_error='' seen_ports=''
+  local direction=${1:-forward} port last_error='' seen_ports=''
   local -a command=()
   MEASURE_FAILURE=''
   for port in "$PEER_PORT" "${IPERF_PORTS[@]}"; do
     [[ " $seen_ports " == *" $port "* ]] && continue
     seen_ports+=" $port"
-    command=(timeout "$(( DURATION + 15 ))" iperf3 -c "$PEER" -p "$port" -P "$WORKERS" -t "$DURATION" --omit 2)
+    command=(-c "$PEER" -p "$port" -P "$WORKERS" -t "$DURATION" --omit 2)
     [[ $direction == reverse ]] && command+=(-R)
-    output=$("${command[@]}" 2>&1) || {
-      last_error=$(compact_iperf_error "$output")
+    run_budgeted_iperf "$(( DURATION + 15 ))" "${command[@]}" || {
+      (( TRAFFIC_BUDGET_BLOCKED == 0 )) || return 1
+      last_error=$(compact_iperf_error "$IPERF_OUTPUT")
       continue
     }
-    if parse_iperf_result "$output"; then
+    if parse_iperf_result "$IPERF_OUTPUT"; then
       if [[ $port != "$PEER_PORT" ]]; then
         warn "对端端口 $PEER_PORT 不可用，已切换到同一对端的可用端口 $port。"
         PEER_PORT=$port
       fi
       return 0
     fi
-    last_error=$(compact_iperf_error "$output")
+    last_error=$(compact_iperf_error "$IPERF_OUTPUT")
   done
   MEASURE_FAILURE=${last_error:-"对端 $PEER 的全部 iperf3 端口无响应或测试超时"}
   return 1
@@ -476,20 +564,14 @@ measure_direction() {
   say "开始${label} ${ROUNDS} 轮测试：并发=$WORKERS，单轮=${DURATION}s。"
   for ((round = 1; round <= ROUNDS; round += 1)); do
     if ! run_measure_iperf "$direction"; then
+      if (( TRAFFIC_BUDGET_BLOCKED )); then rm -f -- "$temporary_file"; warn "$MEASURE_FAILURE"; return 1; fi
       warn "${label}第 $round 轮失败（已尝试同一对端的备用端口）：$MEASURE_FAILURE"
       continue
     fi
     rate=$MEASURE_RATE; retrans=$MEASURE_RETRANS; transfer_mib=$MEASURE_TRANSFER_MIB
     printf '%s\t%s\t%s\n' "$rate" "$retrans" "$transfer_mib" >>"$temporary_file"
     valid=$(( valid + 1 ))
-    MEASURE_STAGE_TRANSFER_MIB=$(( MEASURE_STAGE_TRANSFER_MIB + transfer_mib ))
     say "${label}第 $round 轮：${rate} Mbit/s，重传 ${retrans}，传输约 ${transfer_mib} MiB。"
-    if (( ALLOW_HIGH_TRAFFIC == 0 && MEASURE_STAGE_TRANSFER_MIB > MAX_TEST_GIB * 1024 )); then
-      rm -f "$temporary_file"
-      MEASURE_FAILURE="本阶段实际传输 ${MEASURE_STAGE_TRANSFER_MIB} MiB，已超过 ${MAX_TEST_GIB} GiB 上限"
-      warn "$MEASURE_FAILURE；停止剩余测速。需要继续时显式加入 --allow-high-traffic。"
-      return 1
-    fi
   done
   if (( valid < required )); then
     rm -f "$temporary_file"
@@ -536,10 +618,10 @@ measure_direction() {
 }
 measure() {
   require_linux; require_command timeout; validate_common; ensure_iperf3
+  TRAFFIC_BUDGET_BLOCKED=0
   [[ -n $PEER ]] || auto_pick_peer
   validate_peer
   local tests=$ROUNDS combined_mib
-  MEASURE_STAGE_TRANSFER_MIB=0
   MEASURE_NOISY=0; MEASURE_REVERSE_NOISY=0
   MEASURE_REVERSE_RATE=''; MEASURE_REVERSE_RETRANS_PER_GIB=''; MEASURE_REVERSE_TRANSFER_MIB=''; MEASURE_REVERSE_RATE_SPREAD=''
   (( BIDIRECTIONAL )) && tests=$(( ROUNDS * 2 ))
@@ -563,7 +645,8 @@ measure() {
   line
   say "出站：${MEASURE_RATE} Mbit/s；重传 ${MEASURE_RETRANS_PER_GIB} 次/GiB；波动 ${MEASURE_RATE_SPREAD}%。"
   if (( BIDIRECTIONAL )); then say "入站：${MEASURE_REVERSE_RATE} Mbit/s；重传 ${MEASURE_REVERSE_RETRANS_PER_GIB} 次/GiB；波动 ${MEASURE_REVERSE_RATE_SPREAD}%。"; fi
-  say "本阶段实际传输约 ${combined_mib} MiB。"
+  say "本阶段有效测速样本传输约 ${combined_mib} MiB。"
+  if (( ! ALLOW_HIGH_TRAFFIC )); then say "本次网卡累计计入 $(( TRAFFIC_USED_BYTES / 1048576 )) MiB，预算 ${MAX_TEST_GIB} GiB。"; fi
   say "ping 平均 RTT：${MEASURE_RTT:-未取得} ms。"
   line
 }
@@ -786,7 +869,7 @@ write_facts() {
   if ! { printf 'role\t%s\n' "$ROLE"; printf 'bandwidth_mbit\t%s\n' "$BANDWIDTH_MBIT"; printf 'buffer_bandwidth_mbit\t%s\n' "${BUFFER_BANDWIDTH_MBIT:-$BANDWIDTH_MBIT}"; printf 'target_rtt_ms\t%s\n' "$RTT_MS"; printf 'test_peer_rtt_ms\t%s\n' "${MEASURE_RTT:-}"; printf 'noisy_link\t%s\n' "$NOISY_LINK"; printf 'buffer_bdp_multiplier\t%s\n' "${BUFFER_MULTIPLIER_OVERRIDE:-default}"; printf 'selected_qdisc\t%s\n' "$selected_qdisc"; printf 'tcp_initial_rmem\t%s\n' "$(calculate_initial_rmem "$(calculate_buffer)")"; printf 'tcp_initial_wmem\t%s\n' "$(calculate_initial_wmem "$(calculate_buffer)")"; printf 'peer\t%s\n' "$PEER"; printf 'measured_egress_mbit\t%s\n' "${MEASURE_RATE:-}"; printf 'measured_egress_retrans_per_gib\t%s\n' "${MEASURE_RETRANS_PER_GIB:-}"; printf 'measured_egress_spread_percent\t%s\n' "${MEASURE_RATE_SPREAD:-}"; printf 'measured_ingress_mbit\t%s\n' "${MEASURE_REVERSE_RATE:-}"; printf 'measured_ingress_retrans_per_gib\t%s\n' "${MEASURE_REVERSE_RETRANS_PER_GIB:-}"; printf 'measured_ingress_spread_percent\t%s\n' "${MEASURE_REVERSE_RATE_SPREAD:-}"; printf 'facts_end\t1\n'; } >"$tmp"; then
     rm -f "$tmp"; return 1
   fi
-  tail -n 1 "$tmp" | grep -Fqx $'facts_end\t1' || { rm -f "$tmp"; return 1; }
+  [[ $(tail -n 1 "$tmp") == $'facts_end\t1' ]] || { rm -f "$tmp"; return 1; }
   mv -f "$tmp" "$FACTS_FILE"
 }
 write_experiment_report() {
@@ -869,7 +952,7 @@ write_config() {
   if ! { printf '%s\n' "$MARKER"; printf '# role=%s bandwidth=%sMbit rtt=%sms generated=%s\n' "$ROLE" "$BANDWIDTH_MBIT" "$RTT_MS" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"; for i in "${!KEYS[@]}"; do printf '%s = %s\n' "${KEYS[$i]}" "${VALUES[$i]}"; done; printf '# vps-tcp-safe-tuner-end\n'; } >"$tmp"; then
     rm -f "$tmp"; return 1
   fi
-  tail -n 1 "$tmp" | grep -Fqx '# vps-tcp-safe-tuner-end' || { rm -f "$tmp"; return 1; }
+  [[ $(tail -n 1 "$tmp") == '# vps-tcp-safe-tuner-end' ]] || { rm -f "$tmp"; return 1; }
   mv -f "$tmp" "$CONFIG_FILE"
 }
 restore_snapshot_values() {
@@ -946,6 +1029,7 @@ apply_tuning() {
   (( QDISC_EXPERIMENT == 0 || DEFER_PERSIST == 1 )) || fail '--experiment-qdisc 只能配合 auto/deep 使用，不能配合 apply。'
   require_root; require_linux; require_command sysctl; require_command ip; require_command tc; lock; validate_common
   [[ ! -e $TRANSACTION_FILE && ! -e $CONFIG_TRANSACTION_FILE && ! -e $CONFIG_TRANSACTION_ABSENT ]] || fail '检测到未完成事务；请先执行 rollback 或检查事务快照。'
+  require_no_pending_qdisc_trial
   derive_network_facts; build_settings
   report_sysctl_conflicts "${KEYS[@]}" || fail '存在未处理的 sysctl 配置冲突，未修改系统。'
   show_plan
@@ -1124,8 +1208,50 @@ restore_root_qdisc() {
   tc qdisc replace dev "$iface" root "$kind" "${arguments[@]}"
 }
 remove_qdisc_snapshot() {
-  [[ ${1:-} == "$STATE_DIR"/qdisc-before-shape.* || ${1:-} == "$STATE_DIR"/qdisc-before-fq.* || ${1:-} == "$STATE_DIR"/qdisc-scan.* || ${1:-} == "$STATE_DIR"/qdisc-lab.* ]] && rm -f -- "$1"
+  case ${1:-} in
+    "$STATE_DIR"/qdisc-before-shape.*|"$STATE_DIR"/qdisc-before-fq.*|"$STATE_DIR"/qdisc-lab.*|"$STATE_DIR"/qdisc-trial-snapshot.*) rm -f -- "$1" ;;
+  esac
   return 0
+}
+require_no_pending_qdisc_trial() {
+  [[ ! -e $QDISC_TRIAL_STATE ]] || fail "存在未恢复的临时队列试验：$QDISC_TRIAL_STATE。请先执行 rollback。"
+}
+recover_qdisc_trial() {
+  local iface kind spec
+  [[ -f $QDISC_TRIAL_STATE ]] || return 0
+  IFS=$'\t' read -r iface kind spec <"$QDISC_TRIAL_STATE" || return 1
+  is_safe_iface "$iface" || return 1
+  [[ $kind != mq || $spec == "$STATE_DIR"/qdisc-trial-snapshot.* ]] || return 1
+  if ! restore_root_qdisc "$iface" "$kind" "$spec"; then
+    warn "恢复 $iface 根队列失败；已保留 $QDISC_TRIAL_STATE${spec:+（快照或参数：$spec）}。"
+    return 1
+  fi
+  rm -f -- "$QDISC_TRIAL_STATE" || return 1
+  remove_qdisc_snapshot "$spec"
+}
+begin_qdisc_trial() {
+  local iface=$1 backup snapshot kind spec state
+  validate_iface "$iface"
+  require_no_pending_qdisc_trial
+  install -d -m 700 "$STATE_DIR" || return 1
+  backup=$(mktemp "$STATE_DIR/qdisc-trial-snapshot.XXXXXX") || return 1
+  if ! snapshot=$(qdisc_snapshot "$iface" "$backup") || ! state=$(mktemp "$STATE_DIR/qdisc-trial.XXXXXX"); then
+    rm -f -- "$backup"
+    return 1
+  fi
+  IFS=$'\t' read -r kind spec <<<"$snapshot"
+  [[ $kind == mq ]] || rm -f -- "$backup"
+  if ! printf '%s\t%s\t%s\n' "$iface" "$kind" "$spec" >"$state" || ! mv -f -- "$state" "$QDISC_TRIAL_STATE"; then
+    rm -f -- "$state" "$backup"
+    return 1
+  fi
+  TRIAL_QDISC_KIND=$kind; TRIAL_QDISC_SPEC=$spec
+  trap 'recover_qdisc_trial || exit 1' EXIT
+  trap 'exit 130' INT TERM HUP
+}
+finish_qdisc_trial() {
+  trap - EXIT INT TERM HUP
+  recover_qdisc_trial || fail '临时队列恢复失败；快照已保留，可在网络恢复后执行 rollback。'
 }
 active_qdisc_is_fq() {
   local iface=$1 output root
@@ -1383,10 +1509,16 @@ EOF
   fi
   systemctl daemon-reload && systemctl enable vps-tcp-safe-tuner-qdisc.service >/dev/null
 }
-apply_shape() { validate_iface "$1"; tc qdisc replace dev "$1" root handle 1: htb default 10; tc class replace dev "$1" parent 1: classid 1:10 htb rate "${2}mbit" ceil "${2}mbit"; tc qdisc replace dev "$1" parent 1:10 handle 10: fq; }
+apply_shape() {
+  validate_iface "$1"
+  tc qdisc replace dev "$1" root handle 1: htb default 10 &&
+    tc class replace dev "$1" parent 1: classid 1:10 htb rate "${2}mbit" ceil "${2}mbit" &&
+    tc qdisc replace dev "$1" parent 1:10 handle 10: fq
+}
 shape() {
   require_root; require_linux; require_command tc; require_command systemctl; lock; validate_common; is_positive_integer "$SHAPE_RATE" || fail 'shape 需要 --shape-rate 正整数。'; (( SHAPE_RATE <= 100000 )) || fail '--shape-rate 不能超过 100000 Mbit/s。'
   local iface original original_spec snapshot qdisc_backup
+  require_no_pending_qdisc_trial
   (( ENABLE_SHAPING )) || fail '整形必须显式加入 --enable-shaping。'
   iface=$(default_interface); [[ -n $iface ]] || fail '未检测到默认出口网卡。'
   validate_iface "$iface"
@@ -1410,7 +1542,8 @@ shape() {
   ok '出向整形已应用；请立即使用 verify 对比吞吐和重传。'
 }
 unshape() {
-  require_root; require_linux; require_command tc; require_command systemctl; lock; [[ -f $SHAPE_STATE ]] || { say '未检测到本工具创建的整形。'; return 0; }
+  require_root; require_linux; require_command tc; require_command systemctl; lock; require_no_pending_qdisc_trial
+  [[ -f $SHAPE_STATE ]] || { say '未检测到本工具创建的整形。'; return 0; }
   local iface rate original original_spec; IFS=$'\t' read -r iface rate original original_spec <"$SHAPE_STATE"; qdisc_is_restorable "$original" || fail '整形状态损坏，拒绝猜测原始 qdisc。'
   validate_iface "$iface"; is_positive_integer "$rate" && (( rate <= 100000 )) || fail '整形状态中的速率无效，拒绝继续。'
   managed_file_or_absent "$SHAPE_SCRIPT" "$SHAPE_SCRIPT_MARKER"
@@ -1434,6 +1567,7 @@ probe_shaper_candidate() {
   apply_shape "$iface" "$candidate_rate" || return 2
   if ! measure; then
     restore_root_qdisc "$iface" "$original" "$original_spec" || return 2
+    (( TRAFFIC_BUDGET_BLOCKED == 0 )) || return 3
     return 2
   fi
   restore_root_qdisc "$iface" "$original" "$original_spec" || return 2
@@ -1467,30 +1601,21 @@ probe_adaptive_shaper_candidate() {
 }
 path_quality_check() {
   validate_peer; ensure_iperf3; require_command tc
-  local iface original original_spec snapshot qdisc_backup target_rate
-  local saved_rounds=$ROUNDS saved_bidirectional=$BIDIRECTIONAL saved_bandwidth=$BANDWIDTH_MBIT saved_duration=$DURATION saved_workers=$WORKERS
+  local iface target_rate measured=0
+  local ROUNDS=$ROUNDS BIDIRECTIONAL=0 BANDWIDTH_MBIT=$BANDWIDTH_MBIT DURATION=$DURATION WORKERS=$WORKERS
   iface=$(default_interface); [[ -n $iface ]] || { warn '未检测到默认出口网卡，无法进行路径质量检测。'; return 1; }
-  validate_iface "$iface"
   target_rate=$(( BANDWIDTH_MBIT * 40 / 100 )); (( target_rate < 1 )) && target_rate=1
-  install -d -m 700 "$STATE_DIR"; qdisc_backup=$(mktemp "$STATE_DIR/qdisc-path-check.XXXXXX")
-  snapshot=$(qdisc_snapshot "$iface" "$qdisc_backup") || { rm -f -- "$qdisc_backup"; warn '当前根 qdisc 无法精确重建，跳过路径质量检测。'; return 1; }
-  IFS=$'\t' read -r original original_spec <<<"$snapshot"
-  [[ $original == mq ]] || rm -f -- "$qdisc_backup"
   if (( WIZARD_MODE )); then ROUNDS=1; DURATION=8; WORKERS=1; else ROUNDS=$POLICER_ROUNDS; fi
-  BIDIRECTIONAL=0; BANDWIDTH_MBIT=$target_rate
-  trap 'restore_root_qdisc "$iface" "$original" "$original_spec" >/dev/null 2>&1 || true; remove_qdisc_snapshot "$qdisc_backup"; ROUNDS=$saved_rounds; BIDIRECTIONAL=$saved_bidirectional; BANDWIDTH_MBIT=$saved_bandwidth; DURATION=$saved_duration; WORKERS=$saved_workers' EXIT
-  trap 'exit 130' INT TERM HUP
+  BANDWIDTH_MBIT=$target_rate
+  guard_test_traffic '路径质量检测' "$target_rate" "$ROUNDS" || return 1
+  begin_qdisc_trial "$iface" || { warn '无法保存可恢复的根队列状态，跳过路径质量检测。'; return 1; }
   say "以套餐带宽的 40%（${target_rate}Mbit/s）临时应用 HTB+FQ，检测低于限速器拐点时的线路底噪。"
-  if ! apply_shape "$iface" "$target_rate" || ! measure; then
-    restore_root_qdisc "$iface" "$original" "$original_spec" >/dev/null 2>&1 || true
-    remove_qdisc_snapshot "$qdisc_backup"; ROUNDS=$saved_rounds; BIDIRECTIONAL=$saved_bidirectional; BANDWIDTH_MBIT=$saved_bandwidth; DURATION=$saved_duration; WORKERS=$saved_workers
-    trap - EXIT INT TERM HUP
+  if apply_shape "$iface" "$target_rate" && measure; then measured=1; fi
+  finish_qdisc_trial
+  if (( ! measured )); then
     warn '路径质量检测没有取得可靠样本；基础调优保留，后续扫描会自行判定。'
     return 1
   fi
-  restore_root_qdisc "$iface" "$original" "$original_spec" || fail '路径质量检测后恢复根 qdisc 失败，请立即检查网络。'
-  remove_qdisc_snapshot "$qdisc_backup"; ROUNDS=$saved_rounds; BIDIRECTIONAL=$saved_bidirectional; BANDWIDTH_MBIT=$saved_bandwidth; DURATION=$saved_duration; WORKERS=$saved_workers
-  trap - EXIT INT TERM HUP
   if (( MEASURE_RETRANS_PER_GIB <= RETRANS_PER_GIB_HARD_LIMIT )); then
     ok "40% 速率路径样本干净：${MEASURE_RATE}Mbit/s，重传 ${MEASURE_RETRANS_PER_GIB} 次/GiB。"
   else
@@ -1500,30 +1625,25 @@ path_quality_check() {
 scan_shaper_candidate() {
   RECOMMENDED_SHAPE_RATE=''
   validate_peer; ensure_iperf3; require_command tc
-  local nominal candidate best='' last_clean='' broke_at='' iface original original_spec snapshot saved_rounds saved_bidirectional baseline_retrans_per_gib qdisc_backup probe_status safe_rate refine_steps=0
+  local nominal candidate best='' last_clean='' broke_at='' iface baseline_retrans_per_gib probe_status=0 safe_rate refine_steps=0
+  local BIDIRECTIONAL=0
   local -a coarse=(55 70 82 90 96 100 106 114 123 133 145)
   iface=$(default_interface); [[ -n $iface ]] || fail '未检测到默认出口网卡。'
-  validate_iface "$iface"
-  install -d -m 700 "$STATE_DIR"; qdisc_backup=$(mktemp "$STATE_DIR/qdisc-scan.XXXXXX")
-  snapshot=$(qdisc_snapshot "$iface" "$qdisc_backup") || { rm -f -- "$qdisc_backup"; fail '当前根 qdisc 无法精确重建，拒绝扫描整形。'; }
-  IFS=$'\t' read -r original original_spec <<<"$snapshot"
-  [[ $original == mq ]] || rm -f -- "$qdisc_backup"
   nominal=${MEASURE_RATE:-$BANDWIDTH_MBIT}
-  guard_test_traffic '限速器拐点扫描（自适应上限）' "$nominal" "$(( ${#coarse[@]} + 4 + POLICER_ROUNDS ))" || { warn '已跳过高流量限速器扫描；基础 TCP 调优不受影响。'; remove_qdisc_snapshot "$qdisc_backup"; return 0; }
+  guard_test_traffic '限速器拐点扫描' "$nominal" "$(( ${#coarse[@]} + 4 + POLICER_ROUNDS ))" || { warn '已跳过高流量限速器扫描；基础 TCP 调优不受影响。'; return 0; }
   baseline_retrans_per_gib=${MEASURE_RETRANS_PER_GIB:-0}
   say "开始限速器拐点扫描：以 ${nominal}Mbit 全速基线从 55% 到 145% 自适应粗扫。"
   say "正常候选只测 1 轮；只有疑似丢包拐点才使用 ${POLICER_ROUNDS} 轮复核。"
   say '发现拐点后最多二分精扫 4 档；每轮临时 HTB+FQ 后都会恢复原 qdisc。'
-  confirm "扫描会暂时替换 $iface 的根 qdisc，预计消耗较多流量。继续吗？" || { remove_qdisc_snapshot "$qdisc_backup"; say '已跳过扫描。'; return 0; }
-  saved_rounds=$ROUNDS; saved_bidirectional=$BIDIRECTIONAL; BIDIRECTIONAL=0
-  trap 'restore_root_qdisc "$iface" "$original" "$original_spec" >/dev/null 2>&1 || true; remove_qdisc_snapshot "$qdisc_backup"; ROUNDS=$saved_rounds; BIDIRECTIONAL=$saved_bidirectional' EXIT
-  trap 'exit 130' INT TERM HUP
+  confirm "扫描会暂时替换 $iface 的根 qdisc，预计消耗较多流量。继续吗？" || { say '已跳过扫描。'; return 0; }
+  begin_qdisc_trial "$iface" || fail '无法保存可恢复的根队列状态，拒绝扫描整形。'
   for candidate in "${coarse[@]}"; do
     SHAPE_RATE=$(( nominal * candidate / 100 ))
-    if probe_adaptive_shaper_candidate "$iface" "$original" "$original_spec" "$SHAPE_RATE" "$baseline_retrans_per_gib"; then
+    if probe_adaptive_shaper_candidate "$iface" "$TRIAL_QDISC_KIND" "$TRIAL_QDISC_SPEC" "$SHAPE_RATE" "$baseline_retrans_per_gib"; then
       last_clean=$SHAPE_RATE; best=$SHAPE_RATE
     else
       probe_status=$?
+      (( probe_status != 3 )) || break
       (( probe_status == 1 )) || fail '扫描整形应用或恢复失败，已触发 qdisc 恢复保护。'
       broke_at=$SHAPE_RATE
       break
@@ -1534,19 +1654,18 @@ scan_shaper_candidate() {
     while (( broke_at - last_clean > 1 && refine_steps < 4 )); do
       refine_steps=$(( refine_steps + 1 ))
       candidate=$(( (last_clean + broke_at) / 2 ))
-      if probe_adaptive_shaper_candidate "$iface" "$original" "$original_spec" "$candidate" "$baseline_retrans_per_gib"; then
+      if probe_adaptive_shaper_candidate "$iface" "$TRIAL_QDISC_KIND" "$TRIAL_QDISC_SPEC" "$candidate" "$baseline_retrans_per_gib"; then
         last_clean=$candidate; best=$candidate
       else
         probe_status=$?
+        (( probe_status != 3 )) || break
         (( probe_status == 1 )) || fail '二分精扫应用或恢复失败，已触发 qdisc 恢复保护。'
         broke_at=$candidate
       fi
     done
   fi
-  ROUNDS=$saved_rounds; BIDIRECTIONAL=$saved_bidirectional
-  restore_root_qdisc "$iface" "$original" "$original_spec" || fail '扫描结束时恢复根 qdisc 参数失败，请立即检查网络状态。'
-  trap - EXIT INT TERM HUP
-  remove_qdisc_snapshot "$qdisc_backup"
+  finish_qdisc_trial
+  if (( probe_status == 3 )); then warn '测速预算不足，未使用不完整的拐点结果。'; return 0; fi
   if [[ -n $best && -n $broke_at ]]; then
     safe_rate=$(( best * 97 / 100 )); (( safe_rate < 1 )) && safe_rate=1
     RECOMMENDED_SHAPE_RATE=$safe_rate
@@ -1642,13 +1761,12 @@ auto() {
   fi
 }
 tune_shaper() {
-  local base_rate base_retrans reverse_rate reverse_retrans iface snapshot kind spec backup saved_yes=$ASSUME_YES accepted=0
-  local saved_rounds=$ROUNDS saved_bidirectional=$BIDIRECTIONAL saved_duration=$DURATION saved_workers=$WORKERS
+  local base_rate base_retrans reverse_rate reverse_retrans iface
+  local ASSUME_YES=$ASSUME_YES ROUNDS=$ROUNDS BIDIRECTIONAL=$BIDIRECTIONAL DURATION=$DURATION WORKERS=$WORKERS accepted=0
   [[ ! -f $SHAPE_STATE ]] || { warn '已有受管整形，跳过重复扫描。'; return 0; }
   (( WIZARD_MODE == 0 )) || say '[3/5] 限速器拐点扫描：先记录基础调优后的全速基线。'
   if (( WIZARD_MODE )); then ROUNDS=1; BIDIRECTIONAL=0; DURATION=12; WORKERS=1; fi
   if ! measure; then
-    ROUNDS=$saved_rounds; BIDIRECTIONAL=$saved_bidirectional; DURATION=$saved_duration; WORKERS=$saved_workers
     warn '验证样本不足；已保留完成的基础调优，跳过整形。'; return 0
   fi
   base_rate=$MEASURE_RATE; base_retrans=$MEASURE_RETRANS_PER_GIB
@@ -1660,7 +1778,6 @@ tune_shaper() {
       say '[5/5] 进行一次单流最终验证。'
       measure || warn '最终验证未取得样本；基础调优仍保留。'
     fi
-    ROUNDS=$saved_rounds; BIDIRECTIONAL=$saved_bidirectional; DURATION=$saved_duration; WORKERS=$saved_workers
     return 0
   fi
   scan_shaper_candidate
@@ -1670,15 +1787,11 @@ tune_shaper() {
       say '[5/5] 进行一次单流最终验证。'
       measure || warn '最终验证未取得样本；基础调优仍保留。'
     fi
-    ROUNDS=$saved_rounds; BIDIRECTIONAL=$saved_bidirectional; DURATION=$saved_duration; WORKERS=$saved_workers
     return 0
   fi
   (( WIZARD_MODE == 0 )) || say "[4/5] 临时应用 ${RECOMMENDED_SHAPE_RATE}Mbit/s 候选整形。"
-  iface=$(default_interface); backup=$(mktemp "$STATE_DIR/qdisc-lab.XXXXXX")
-  snapshot=$(qdisc_snapshot "$iface" "$backup") || { rm -f "$backup"; return 1; }
-  IFS=$'\t' read -r kind spec <<<"$snapshot"
-  trap 'restore_root_qdisc "$iface" "$kind" "$spec" || true; remove_qdisc_snapshot "$backup"' EXIT
-  trap 'exit 130' INT TERM HUP
+  iface=$(default_interface)
+  begin_qdisc_trial "$iface" || fail '无法保存可恢复的根队列状态，拒绝应用临时整形。'
   (( WIZARD_MODE == 0 )) || say '[5/5] 使用同一对端复测候选整形，只有吞吐/重传达标才持久化。'
   if apply_shape "$iface" "$RECOMMENDED_SHAPE_RATE" && measure; then
     if ! is_material_regression "$base_rate" "$base_retrans" "$MEASURE_RATE" "$MEASURE_RETRANS_PER_GIB" &&
@@ -1687,16 +1800,12 @@ tune_shaper() {
          (( MEASURE_RATE * 100 >= base_rate * 95 && MEASURE_RETRANS_PER_GIB * 2 <= base_retrans )); then accepted=1; fi
     fi
   fi
-  restore_root_qdisc "$iface" "$kind" "$spec" || fail '候选整形验证后队列恢复失败；已保留恢复保护。'
-  trap - EXIT INT TERM HUP
-  remove_qdisc_snapshot "$backup"
+  finish_qdisc_trial
   if (( accepted )); then
     SHAPE_RATE=$RECOMMENDED_SHAPE_RATE; ASSUME_YES=1
     shape
-    ASSUME_YES=$saved_yes
     ok '候选整形已通过同对端复测并持久化：吞吐提高至少 5%，或吞吐保持 95% 且重传减少至少一半。'
   else say '候选整形未证实收益；保留基础调优及原队列，不持久化限速。'; fi
-  ROUNDS=$saved_rounds; BIDIRECTIONAL=$saved_bidirectional; DURATION=$saved_duration; WORKERS=$saved_workers
 }
 route_field() {
   awk -v key="$1" '{for(i=1;i<NF;i++)if($i==key){print $(i+1);exit}}' <<<"$2"
@@ -1804,8 +1913,10 @@ remove_runtime_service() {
   if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then systemctl daemon-reload; fi
 }
 wizard() {
-  local saved_yes=$ASSUME_YES estimated_gib menu_high_traffic=0
-  require_root; require_linux; validate_common; ensure_iperf3
+  local saved_yes=$ASSUME_YES estimated_gib
+  require_root; require_linux; require_command timeout; validate_common; ensure_iperf3
+  if (( ALLOW_HIGH_TRAFFIC )); then warn '已明确允许本次测速超出流量预算。'
+  else say "本次公共选点、容量探测和后续测速共用 ${MAX_TEST_GIB} GiB 预算。"; fi
   [[ -n $PEER ]] || auto_pick_peer
   validate_peer
   if [[ -z $BANDWIDTH_MBIT ]]; then
@@ -1817,26 +1928,15 @@ wizard() {
     say "实测容量约 ${BANDWIDTH_MBIT}Mbit/s；TCP 窗口按 ${BUFFER_BANDWIDTH_MBIT}Mbit/s 常见端口档位推导。"
   fi
   [[ -n $RTT_MS ]] || RTT_MS=$AUTO_TARGET_RTT_MS
-  # 与 tcpfit 的一键流程保持同一量级：40%单流检查、单流基线、最多约18档自适应扫描、单流复测。
-  # 实际在全速基线干净时会提前结束，通常远低于上限。
   estimated_gib=$(estimate_wizard_traffic_gib "$BANDWIDTH_MBIT")
-  if (( MENU_MODE )); then
-    say "五阶段一键调优：按 ${BANDWIDTH_MBIT}Mbit/s 估算，完整扫描最多约 ${estimated_gib} GiB；基线干净会提前结束。"
-    if (( estimated_gib > MAX_TEST_GIB )); then
-      menu_high_traffic=1
-      warn "带宽较高，完整扫描可能超过默认 ${MAX_TEST_GIB}GiB；下面的唯一一次开始确认同时作为本次流量授权。"
-    fi
-  else
-    say "五阶段一键调优：按 ${BANDWIDTH_MBIT}Mbit/s 估算，完整扫描最多约 ${estimated_gib} GiB；基线干净会提前结束。"
-    if (( estimated_gib > MAX_TEST_GIB && ALLOW_HIGH_TRAFFIC == 0 )); then
-      fail '非菜单完整扫描超过流量护栏；请显式加入 --allow-high-traffic，或使用 tune 只做基础调优。'
-    fi
+  say "五阶段一键调优：按 ${BANDWIDTH_MBIT} Mbit/s 估算，完整流程约 ${estimated_gib} GiB；基线干净时会提前结束扫描。"
+  if (( ! ALLOW_HIGH_TRAFFIC && estimated_gib > MAX_TEST_GIB )); then
+    warn '完整流程的估算超过预算；继续时仅执行预算允许的测速阶段。可用 --max-test-gib 调整预算。'
   fi
   line
   say '五阶段流程：1 基础调优 → 2 40%路径质量 → 3 policer拐点扫描 → 4 候选整形 → 5 同对端复测。'
   say "带宽=${BANDWIDTH_MBIT}Mbit/s；目标RTT=${RTT_MS}ms；对端=$PEER:$PEER_PORT；用途=$ROLE。"
   confirm_default_yes '开始完整五阶段调优吗？' || { say '已取消，未修改系统。'; return 0; }
-  (( menu_high_traffic == 0 )) || ALLOW_HIGH_TRAFFIC=1
   ASSUME_YES=1; WIZARD_MODE=1; ENABLE_SHAPING=0
   say '[1/5] 基础调优：快照、BBR、活动FQ、自适应缓冲区、丢包恢复与initcwnd。'
   tune
@@ -1889,12 +1989,22 @@ status() {
   [[ -f $FACTS_FILE ]] && { say '上次调优事实：'; yellow "$(cat "$FACTS_FILE")"; printf '\n'; }
   [[ -f $SNAPSHOT_FILE ]] && say "可回滚快照：$SNAPSHOT_FILE" || say '没有 sysctl 快照。'; [[ -f $SHAPE_STATE ]] && say "已存在本工具整形：$(tr '\t' ' ' <"$SHAPE_STATE")" || say '没有本工具整形。'
   [[ -f $QDISC_TUNE_STATE ]] && say "本工具已管理活动 FQ；原活动队列快照：$(tr '\t' ' ' <"$QDISC_TUNE_STATE")" || say '没有本工具管理的活动 qdisc。'
+  if [[ -f $QDISC_TRIAL_STATE ]]; then warn "存在未恢复的临时队列试验：$QDISC_TRIAL_STATE。可执行 rollback。"; fi
   if [[ -f $TRANSACTION_FILE ]]; then warn '检测到未完成的调优事务；请重新运行调优或执行回滚后再继续。'; fi
 }
 rollback() {
-  require_root; require_linux; require_command sysctl; lock; [[ -f $SNAPSHOT_FILE ]] || fail '未找到首次快照；拒绝猜测系统原始值。'
+  require_root; require_linux; require_command sysctl; lock
+  if [[ ! -f $SNAPSHOT_FILE && -f $QDISC_TRIAL_STATE ]]; then
+    if (( DRY_RUN )); then say '将恢复未完成的临时队列试验。'; return 0; fi
+    confirm '仅恢复临时队列试验前的活动队列吗？' || { say '已取消。'; return 0; }
+    recover_qdisc_trial || fail '未恢复临时队列；快照仍保留。'
+    ok '已恢复临时队列试验前的活动队列。'
+    return 0
+  fi
+  [[ -f $SNAPSHOT_FILE ]] || fail '未找到首次快照；拒绝猜测系统原始值。'
   (( DRY_RUN )) && { say '将恢复 sysctl 与活动 qdisc 快照，并移除本工具配置和整形。'; return 0; }; confirm '恢复首次 sysctl/活动 qdisc 快照并移除本工具的持久化配置和整形吗？' || { say '已取消。'; return 0; }
   remove_runtime_service || fail '无法停止网络恢复服务；已保留状态，避免回滚后被重新应用。'
+  recover_qdisc_trial || fail '未恢复临时队列；快照仍保留。'
   restore_route_windows || fail '初始窗口恢复失败；路由快照保留，请恢复网卡连接后重试。'
   [[ -f $SHAPE_STATE ]] && { ASSUME_YES=1; unshape; }
   restore_snapshot_values || fail "部分 sysctl 恢复失败；配置和快照均已保留，请检查后重试：$SNAPSHOT_FILE"

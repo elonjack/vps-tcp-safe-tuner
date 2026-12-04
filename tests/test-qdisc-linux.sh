@@ -8,7 +8,14 @@ export VPS_TCP_TUNE_LIBRARY=1
 source "$SCRIPT_DIR/../vps-tcp-tune.sh"
 
 iface="vqt$$"
-cleanup() { ip link del "$iface" >/dev/null 2>&1 || true; }
+namespace="vqt-mq-$$"
+fixture=$(mktemp -d /tmp/vps-tuner-qdisc.XXXXXX)
+cleanup() {
+  ip link del "$iface" >/dev/null 2>&1 || true
+  ip netns del "$namespace" >/dev/null 2>&1 || true
+  rm -f -- "$fixture/tuner.sh" "$fixture/mq-before" "$fixture/mq-after" "$fixture"/state/*
+  rmdir "$fixture/state" "$fixture" 2>/dev/null || true
+}
 trap cleanup EXIT
 
 ip link add "$iface" type dummy
@@ -28,4 +35,52 @@ restored=$(tc qdisc show dev "$iface")
   exit 1
 }
 
-printf '真实 Linux qdisc 恢复测试通过。\n'
+printf '真实 Linux fq_codel 根队列恢复测试通过。\n'
+
+sed "s@^readonly STATE_DIR=.*@readonly STATE_DIR='$fixture/state'@" "$SCRIPT_DIR/../vps-tcp-tune.sh" >"$fixture/tuner.sh"
+ip netns add "$namespace"
+ip netns exec "$namespace" bash -s "$fixture" <<'QDISC_TEST'
+set -Eeuo pipefail
+fixture=$1
+source "$fixture/tuner.sh"
+
+ip link add mq0 numtxqueues 2 numrxqueues 2 type veth peer name mqpeer
+ip link set mq0 up
+ip link set mqpeer up
+tc qdisc replace dev mq0 root handle 1: mq
+tc qdisc replace dev mq0 parent 1:1 fq limit 4096
+tc qdisc replace dev mq0 parent 1:2 fq_codel limit 8192 flows 512
+[[ $(qdisc_snapshot mq0 "$fixture/mq-before") == $'mq\t'* ]]
+
+(
+  begin_qdisc_trial mq0
+  apply_shape mq0 30
+  [[ $(tc qdisc show dev mq0) == *'qdisc htb 1: root'* ]]
+  finish_qdisc_trial
+)
+[[ ! -e $QDISC_TRIAL_STATE ]]
+[[ $(qdisc_snapshot mq0 "$fixture/mq-after") == $'mq\t'* ]]
+diff -u <(sort "$fixture/mq-before") <(sort "$fixture/mq-after")
+printf '临时 HTB 结束后，两条真实 mq 子队列及参数均已恢复。\n'
+
+status=0
+(
+  begin_qdisc_trial mq0 || exit 10
+  apply_shape mq0 30 || exit 11
+  ip link set mq0 down || exit 12
+  ip link set mq0 name parked0 || exit 13
+  kill -TERM "$BASHPID"
+) || status=$?
+(( status == 1 ))
+IFS=$'\t' read -r saved_iface saved_kind saved_snapshot <"$QDISC_TRIAL_STATE"
+[[ $saved_iface == mq0 && $saved_kind == mq ]]
+diff -u <(sort "$fixture/mq-before") <(sort "$saved_snapshot")
+
+ip link set parked0 name mq0
+ip link set mq0 up
+recover_qdisc_trial
+[[ ! -e $QDISC_TRIAL_STATE && ! -e $saved_snapshot ]]
+[[ $(qdisc_snapshot mq0 "$fixture/mq-after") == $'mq\t'* ]]
+diff -u <(sort "$fixture/mq-before") <(sort "$fixture/mq-after")
+printf '真实网卡暂时不可用时快照被保留，恢复网卡后重试成功。\n'
+QDISC_TEST
